@@ -1,4 +1,6 @@
-import json, os, re, urllib.request, time
+import json, os, re, urllib.request, time, ssl
+from urllib.error import HTTPError, URLError
+import certifi
 from harness import check_permission, MAX_STEPS, record, validate_inputs, verify_plan
 from rag import search_travel_docs
 from tools import filter_spots, optimize_itinerary, build_schedule_table, draw_budget_chart
@@ -32,7 +34,7 @@ def _state_summary(state):
     if "plans" in state: summary["plan_count"]=len(state["plans"])
     return summary
 
-def _ask_model(provider,model,state,timeout=6):
+def _ask_model(provider,model,state,timeout=20):
     prompt="읽기 전용 여행 에이전트입니다. 관찰과 목표에 따라 다음 도구 하나를 선택하세요. 후보가 없으면 finish. 가능한 도구 중 선택하고 JSON {\"tool\":\"도구명\"}만 반환하세요. 계산하지 마세요. 도구 목록: "+json.dumps(allowed_next(state),ensure_ascii=False)+"\n관찰: "+json.dumps(_state_summary(state),ensure_ascii=False)
     if provider=="Gemini":
         if not re.fullmatch(r"[A-Za-z0-9._-]+",model): raise ValueError("모델 설정 오류")
@@ -43,9 +45,21 @@ def _ask_model(provider,model,state,timeout=6):
         url="http://127.0.0.1:11434/api/chat";headers={"Content-Type":"application/json"}
         payload={"model":model,"messages":[{"role":"user","content":prompt}],"stream":False,"format":"json","options":{"temperature":0}}
     request=urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers,method="POST")
-    with urllib.request.urlopen(request,timeout=timeout) as res: body=json.loads(res.read())
+    context = ssl.create_default_context(cafile=certifi.where()) if provider == "Gemini" else None
+    with urllib.request.urlopen(request,timeout=timeout,context=context) as res: body=json.loads(res.read())
     content=body["candidates"][0]["content"]["parts"][0]["text"] if provider=="Gemini" else body["message"]["content"]
     return json.loads(content).get("tool")
+
+def _safe_error(exc):
+    # Fixed labels only; never serialize exception text, request URLs, keys or model responses.
+    if isinstance(exc, HTTPError):
+        return {400:"HTTP 400 · 인증 또는 요청 형식 확인",401:"HTTP 401 · 인증 확인",403:"HTTP 403 · 접근 권한 확인",404:"HTTP 404 · 모델 설정 확인",429:"HTTP 429 · 사용 한도 확인",503:"HTTP 503 · 서비스 일시 오류"}.get(exc.code,"HTTP 요청 오류")
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, ssl.SSLCertVerificationError): return "SSL 인증서 검증 실패"
+    if isinstance(reason, TimeoutError): return "응답 시간 초과"
+    if isinstance(exc, URLError): return "네트워크 연결 오류"
+    if isinstance(exc, (ValueError, KeyError, IndexError, TypeError)): return "응답 형식 오류"
+    return "연결 오류 · 상세 정보 비공개"
 
 def _execute(tool,state):
     a=state["input"]
@@ -74,11 +88,11 @@ def run_agent(city,budget,count,preferences="",indoor_only=False,exclude="",max_
         tool=None; source="규칙"
         if active:
             try:
-                remaining=35-(time.monotonic()-started)
+                remaining=100-(time.monotonic()-started)
                 if remaining<=1: raise TimeoutError()
-                tool=_ask_model(provider,model,state,timeout=min(6,remaining));source="LLM"
-            except Exception:
-                active=False;failure=True;record(log,step,"LLM 연결 또는 응답 오류","복구","민감한 오류 세부정보 미표시; 규칙 기반 전환");continue
+                tool=_ask_model(provider,model,state,timeout=min(20,remaining));source="LLM"
+            except Exception as exc:
+                active=False;failure=True;record(log,step,"LLM 연결 또는 응답 오류","복구",_safe_error(exc)+" · 규칙 기반 전환");continue
             if not check_permission(tool) or tool not in options:
                 record(log,step,"허용 목록 또는 실행 전제조건 검사","미허용 호출","차단됨");state["last_observation"]="도구 호출 차단";active=False;failure=True;continue
         else:tool=choose_next_tool(state)
